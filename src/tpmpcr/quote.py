@@ -68,11 +68,11 @@ def selected_indexes(bitmap):
         for bit in range(4):
             if value & (1 << bit):
                 index = position * 4 + bit
-                if position > 1:
-                    index = position * 4 + (3 - bit)
                 if index > MAX_PCR:
                     raise ValueError(ERROR)
                 picked.append(index)
+    if not picked:
+        raise ValueError(ERROR)
     return sorted(picked)
 
 
@@ -83,10 +83,10 @@ def parse_attest(quote):
     expected = {"magic", "type", "qualified_signer", "extra_data", "signature"}
     if set(quote) != expected:
         raise ValueError(ERROR)
-    magic = _hex(quote["magic"].lower(), 8)
+    magic = _hex(quote["magic"], 8)
     if magic != MAGIC:
         raise ValueError(ERROR)
-    kind = _hex(quote["type"].lower(), 4)
+    kind = _hex(quote["type"], 4)
     if kind != TYPE:
         raise ValueError(ERROR)
     signer = _hex(quote["qualified_signer"], 64)
@@ -104,12 +104,21 @@ def parse_attest(quote):
 
 
 def pcr_digest(selection, values):
-    """Hash the selected PCR values in contract order."""
+    """Hash the selected PCR values in contract order.
+
+    Banks follow the selection table's declared order; within one bank the
+    PCR indexes are ascending. Every entry contributes the three segments
+    ``bank``, ``index`` and ``value`` joined by vertical bars.
+    """
     parts = []
-    for item in reversed(selection):
-        table = values[item["bank"]]
-        for index in sorted(item["indexes"]):
-            parts.append(item["bank"])
+    for item in selection:
+        bank = item["bank"]
+        table = values[bank]
+        indexes = item.get("indexes")
+        if indexes is None:
+            indexes = selected_indexes(item["bitmap"])
+        for index in sorted(indexes):
+            parts.append(bank)
             parts.append(str(index))
             parts.append(table[str(index)])
     material = "|".join(parts)
@@ -173,17 +182,18 @@ def run_quote(document, nonce, cached=None, policy="strict"):
         if set(values) != set(banks):
             raise ValueError(ERROR)
         for item in parsed:
-            table = values[item["bank"]]
+            bank = item["bank"]
+            table = values[bank]
             if not isinstance(table, dict) or not table:
                 raise ValueError(ERROR)
             chosen = set(item["indexes"])
+            width = WIDTHS[bank]
             for key, value in table.items():
                 if not isinstance(key, str) or not key.isdigit():
                     raise ValueError(ERROR)
                 index = int(key)
-                if index > MAX_PCR:
+                if index > MAX_PCR or index not in chosen:
                     raise ValueError(ERROR)
-                width = 64
                 if not isinstance(value, str):
                     raise ValueError(ERROR)
                 if len(value) != width or any(char not in HEX for char in value):
@@ -200,12 +210,14 @@ def run_quote(document, nonce, cached=None, policy="strict"):
     except (ValueError, TypeError, KeyError):
         return _reject("digest", "pcr_digest", policy)
     try:
-        expected_nonce = _hex(nonce.lower(), 64)
-        if quote["extra_data"] != expected_nonce:
+        caller_nonce = _hex(nonce, 64)
+        if quote["extra_data"] != caller_nonce:
             raise ValueError(ERROR)
         expected_sig = signature_value(
             document["pcr_digest"], quote["extra_data"], quote["qualified_signer"]
         )
+        if quote["signature"]["sig"] != expected_sig:
+            raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
         return _reject("nonce", "nonce_binding", policy)
     clock = 0
@@ -219,7 +231,7 @@ def run_quote(document, nonce, cached=None, policy="strict"):
             previous_reset = _uint(cached.get("reset_count"), 0, (1 << 32) - 1)
             if reset_count < previous_reset:
                 raise ValueError(ERROR)
-            if clock < previous_clock:
+            if reset_count == previous_reset and clock < previous_clock:
                 raise ValueError(ERROR)
         if policy == "strict":
             chosen = set()
@@ -228,11 +240,7 @@ def run_quote(document, nonce, cached=None, policy="strict"):
             if 0 not in chosen or 7 not in chosen:
                 raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
-        return dict(
-            _reject("policy", "clock_policy", policy),
-            selected={item["bank"]: list(item["indexes"]) for item in parsed},
-            pcr_digest=document["pcr_digest"],
-        )
+        return _reject("policy", "clock_policy", policy)
     return {
         "state": "accepted",
         "stage": "policy",
